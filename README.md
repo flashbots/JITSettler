@@ -30,7 +30,7 @@ separate contract that calls the route's executor on the settler's behalf.
 | `setRoute(executor, data)` | builder | Stores the route for this block. The setter is `msg.sender`. A later post replaces an earlier one. |
 | `peek(req)` | caller | Returns the setter of this block's route, or 0 if there is none. The settler ignores `req`. It is there so a builder can read the request when it simulates the swap before posting. |
 | `swap(req, callback)` | caller | Runs the route and returns `amountOut`. With `callback` set, it first asks the caller whether to run the route and for its floor. Reverts if there is no route, the caller declines, the route fails, or the output is too low. A revert means "fall back". |
-| `reportDefault(req, amountOut)` | caller | Emits `JITDefaultV1` after the caller ran its default route. Optional. Changes no state. |
+| `reportDefault(req, amountOut)` | caller | Emits `JITDefaultV1` after the caller ran its default route. Recommended. Changes no state. |
 | `currentRoute()` | executor, venue | While a route runs, returns its setter and the caller of the swap; otherwise 0. |
 
 Below, `req` is the request `(tokenIn, tokenOut, amountIn, amountOutMin, recipient)`. The route
@@ -214,12 +214,12 @@ A builder can route a caller's swaps only if the caller follows these rules.
    Whoever sees the transaction, for example in a public mempool, can post a route directly
    before it that pays exactly `amountOutMin`, and keep the rest.
 
-**Optional: report the default.** When the default route runs, the caller can call
+**Recommended: report the default.** When the default route runs, the caller can call
 `reportDefault` once, after its call to `peek` or `swap`. The report's `amountOut` is the output
 a route has to beat. Measure it as `swap` measures a fill: the growth of `recipient`'s `tokenOut`
 balance. Builders count a report only when its `reporter` is the contract that called `peek` or
 `swap`, so another contract in the transaction cannot fake one. Without a report, the builder
-traces the default's transfers.
+traces the default's transfers, which can overstate the default.
 
 ### What a builder does
 
