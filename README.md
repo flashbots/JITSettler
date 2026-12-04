@@ -11,7 +11,9 @@ Designed by Flashbots in collaboration with [Gattaca](https://github.com/gattaca
 from Gattaca's proof of concept,
 [gattaca-com/jit-settler-poc](https://github.com/gattaca-com/jit-settler-poc).
 
-**Status:** not audited and not deployed. The previous version, v1.3.0, is deployed on mainnet at
+**Status:** not audited. Deployed on Ethereum mainnet at
+`0x96A875242618E50450F470646FFF8980fC2d406B`. Its sandbox is at
+`0xd5757841258b2C388319977CCdc4aEa6822A2729`. The previous version, v1.3.0, is deployed on mainnet at
 `0xd43F34Dd4fcEd2829eFfaC16064B436B98d23CF7`. Its source is in
 [`reference/v1.3.0`](reference/v1.3.0) (see [History](#history)).
 
