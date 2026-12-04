@@ -1,8 +1,11 @@
 # JITSettler
 
 A settler for just-in-time (JIT) routes. A block builder posts a route for a swap in the
-transaction just before that swap. The aggregator's swap then fills through the route, or falls
-back to the aggregator's own default route.
+transaction directly before that swap. The aggregator's swap then fills through the route, or
+falls back to the aggregator's own default route.
+
+In this README, the **caller** is the aggregator's contract that calls the settler. The **order**
+is the user's transaction that contains that call.
 
 We expect a builder to work with many routers and post, for each swap, the best route any of them
 offers. Each route names its own executor, so adding a router needs no change to the settler.
@@ -19,18 +22,19 @@ from Gattaca's proof of concept,
 
 ## How it works
 
-`src/JITSettler.sol` has one route slot, a sandbox and these functions.
+`src/JITSettler.sol` has one route slot and these functions. It also deploys a **sandbox**: a
+separate contract that calls the route's executor on the settler's behalf.
 
 | Function | Caller | What it does |
 |---|---|---|
 | `setRoute(executor, data)` | builder | Stores the route for this block. The setter is `msg.sender`. A later post replaces an earlier one. |
-| `peek(req)` | aggregator | Returns the setter of this block's route, or 0 if there is none. The settler ignores `req`. It is there so a builder can read the request when it simulates the swap before posting. |
-| `swap(req, callback)` | aggregator | Runs the route and returns `amountOut`. With `callback` set, it first asks the caller whether to run the route and for its floor. Reverts if there is no route, the caller declines, the route fails, or the output is too low. A revert means "fall back". |
-| `reportDefault(req, amountOut)` | aggregator | Emits `JITDefaultV1` after the aggregator ran its default route. Optional. Changes no state. |
+| `peek(req)` | caller | Returns the setter of this block's route, or 0 if there is none. The settler ignores `req`. It is there so a builder can read the request when it simulates the swap before posting. |
+| `swap(req, callback)` | caller | Runs the route and returns `amountOut`. With `callback` set, it first asks the caller whether to run the route and for its floor. Reverts if there is no route, the caller declines, the route fails, or the output is too low. A revert means "fall back". |
+| `reportDefault(req, amountOut)` | caller | Emits `JITDefaultV1` after the caller ran its default route. Optional. Changes no state. |
 | `currentRoute()` | executor, venue | While a route runs, returns its setter and the caller of the swap; otherwise 0. |
 
 Below, `req` is the request `(tokenIn, tokenOut, amountIn, amountOutMin, recipient)`. The route
-gets all the gas the call to `swap` has (requirement 6).
+gets all the gas the call to `swap` has (requirements 5 and 6).
 
 `swap`:
 
@@ -53,8 +57,8 @@ gets all the gas the call to `swap` has (requirement 6).
 - The recipient's `tokenOut` balance grows by at least the floor, or the swap reverts. The
   settler measures only the balance change. If `tokenOut` rebases, or a token hook (for example
   ERC-777) lets someone pay the recipient during the swap, that counts as output too.
-- The sandbox, not the settler, calls the executor. A route therefore cannot spend approvals given
-  to the settler, even if it names a token as its executor. Approve the settler, never the sandbox.
+- A route cannot spend approvals given to the settler, even if it names a token as its executor,
+  because the sandbox calls the executor. Approve the settler, never the sandbox.
 - A post allows at most one successful swap, in the block it was posted. A reverted swap,
   including a declined one, leaves the route live. "In the block" means "at the same `block.timestamp`", which is one block on Ethereum
   mainnet. On a chain where several blocks share a timestamp, a route lives across all of them.
@@ -65,14 +69,15 @@ caller checks.
 
 The executor is code the setter chose, running inside the caller's transaction. It can call back
 into the caller's contract, so every external function of the caller that changes state or moves
-tokens needs a re-entry guard. It can also use all the gas it gets (requirement 6). The flows below show the guard.
+tokens needs a re-entry guard. The flows below show the guard.
 
 ### Integrating as a caller
 
-The request is fixed when the user signs. Flows A and B branch on what `peek` returns and call
-`swap(req, false)`. Flow C calls `swap(req, true)`, which asks the caller instead. All three take
-the same calldata: `req`, `trustedSetters` and `defaultRoute`. A caller that cannot add contract code can
-still use flow A through generic call actions, if it can catch a revert and fall back.
+The user fixes the request when they sign. Flows A and B branch on what `peek` returns and call
+`swap(req, false)`. Flow C calls `swap(req, true)`, which asks the caller instead. In all three,
+`execute` takes the same arguments: `req`, `trustedSetters` and `defaultRoute`. A caller that
+cannot add contract code can still use flow A through generic call actions, if it can catch a
+revert and fall back.
 
 **Flow A: efficient.** The caller trusts the setter to post only routes that beat its default.
 
@@ -85,7 +90,7 @@ function execute(req, trustedSetters, defaultRoute) nonReentrant:
         catch:
             // fall through to the default
     out = runDefault(defaultRoute)
-    require(out >= userMinOut)
+    require(out >= req.amountOutMin)
     settler.reportDefault(req, out)
     return out
 ```
@@ -108,7 +113,7 @@ function execute(req, trustedSetters, defaultRoute) nonReentrant:
                 catch:
                     // fall through to the default
     out = runDefault(defaultRoute)
-    require(out >= userMinOut)
+    require(out >= req.amountOutMin)
     settler.reportDefault(req, out)
     return out
 
@@ -144,71 +149,83 @@ returns the floor or reverts to decline. The floor can come from a trial of the 
 flow B.
 
 ```
+transient pending                                // req and trustedSetters of the running execute
+
 function execute(req, trustedSetters, defaultRoute) nonReentrant:
+    pending = (req, trustedSetters)
     try settler.swap(req, true) -> out:
+        delete pending
         return out
     catch:
         // no route, declined, or the route failed; fall through to the default
+    delete pending
     out = runDefault(defaultRoute)
-    require(out >= userMinOut)
+    require(out >= req.amountOutMin)
+    settler.reportDefault(req, out)
     return out
 
 function routeAvailable(setter) -> floor:
-    require(msg.sender == settler and inExecute)
-    require(setter in trustedSetters)          // a revert declines the route
-    approve(settler, req.amountIn)             // approve only when a route exists
-    return 0                                   // or dOut + 1 from a trial of the default
+    require(msg.sender == settler and pending is set)  // only inside execute's swap
+    require(setter in pending.trustedSetters)          // a revert declines the route
+    approve(settler, pending.req.amountIn)             // approve only when a route exists
+    return 0                                           // or dOut + 1 from a trial of the default
 ```
 
+`routeAvailable` receives only the setter, so `execute` keeps the request and its trusted setters
+in transient storage for it. If `swap` reverts, the approval made in `routeAvailable` reverts
+with it.
+
 Set `req.amountOutMin` to the user's minimum. The callback can only raise the floor above it.
-The route's data is loaded only after the caller accepts, so declining a large route costs
-little. A decline reverts, so the route stays live for later callers. If the callback posts a route itself, the call counts
-as declined. Only set `callback` if your contract implements `routeAvailable`: a caller without
-it declines every route. A revert's data may come from the executor, so treat any revert as
-"fall back".
+The settler loads the route's data only after the caller accepts, so declining a large route
+costs little. A decline reverts, so the route stays live for later callers. If the callback
+posts a route itself, the call counts as declined. Only set `callback` if your contract
+implements `routeAvailable`: a caller without it declines every route. A revert's data may come
+from the executor, so treat any revert as "fall back".
 
 ### Caller requirements
 
-A builder can only route a caller's swaps if the caller follows these rules.
+A builder can route a caller's swaps only if the caller follows these rules.
 
-1. **Static request.** All five request fields are fixed when the user signs. They must not depend on
-   state that the post or earlier transactions change, such as "my whole balance". Otherwise a
-   route built for one request meets another and reverts.
-2. **Visible without a route.** With no route posted, the transaction calls `peek`, `swap` or
-   `reportDefault` with the request. This is how a builder finds the order.
-3. **Report the default (optional).** When the default route runs, a caller may call
-   `reportDefault`, once. Its `amountOut` gives the builder the benchmark a route has to beat.
-   Builders count a report only when its `reporter` is the contract that called `peek` or a swap
-   function, so another contract in the transaction cannot fake one. Without a report, the builder
-   traces the default's transfers.
-4. **Same request everywhere.** `peek`, `swap` and `reportDefault` get the same request, so the
+1. **Static request.** All five request fields are fixed when the user signs. They must not
+   depend on state that the post or earlier transactions change, such as "my whole balance".
+   Otherwise a route built for one request meets another and reverts.
+2. **Visible without a route.** With no route posted, the transaction calls `peek` or `swap` with
+   the request. This is how a builder finds the order.
+3. **Same request everywhere.** `peek`, `swap` and `reportDefault` get the same request, so the
    builder can match them.
-5. **Measure the default like a fill.** Report the growth of `recipient`'s `tokenOut` balance, as
-   `swap` measures it, so the two outputs compare.
-6. **Never fail the order on a JIT revert.** Call `swap` in `try`/`catch` and fall back on any
-   revert. A route that was replaced, went stale or ran out of gas then costs a fall-back, not the
-   user's transaction. The route gets all the gas the call has. If you check setters (flows A,
-   B and C above), you rely on the builder: it posts a route only when your whole transaction
-   succeeds with it in simulation, and it sizes routes from the gas your transaction has. Leave
-   headroom in the transaction's gas limit, because a route can use more gas than your default.
-   If you do not check setters, you must cap your own call, for example
+4. **Never fail the order on a JIT revert.** Call `swap` in `try`/`catch` and fall back on any
+   revert. A route that was replaced, went stale or ran out of gas then costs a fall-back, not
+   the user's transaction.
+5. **If you check setters, leave gas headroom.** You rely on the builder: it posts a route only
+   when your whole transaction succeeds with it in simulation, and it sizes routes from the gas
+   your transaction has. A route can use more gas than your default, so leave headroom in the
+   transaction's gas limit. Flows A, B and C all check setters.
+6. **If you do not check setters, cap the call.** For example, call
    `settler.swap{gas: cap}(req, false)`, and keep enough gas for your default route. Anyone can
-   post a route, and the cap is all that bounds what it costs you: loading its data (about 2.1k
-   gas per 32 bytes), the transfer of `tokenIn` (including any token hooks) and the executor.
-   Builders see a cap in simulation and only post routes that fit it.
+   post a route, and the cap is the only bound on what it costs you. The cost covers loading the
+   route's data (about 2.1k gas per 32 bytes), the transfer of `tokenIn` (including any token
+   hooks) and the executor. Builders see the cap in simulation and post only routes that fit it.
 7. **Funded and approved.** When it calls `swap`, `msg.sender` holds `amountIn` of `tokenIn` and
    has approved the settler for it.
 8. **ERC-20 tokens only.** The settler uses `transferFrom` and `balanceOf`. Wrap or unwrap native
    ETH outside the JIT path.
-9. **Check setters.** Keep a list of setters you trust and compare `peek`'s result with it. Without
-   the check, flow A runs anyone's route. Whoever sees the transaction, for example in a public
-   mempool, can post a route just before it that pays exactly `amountOutMin`, and keep the rest.
+9. **Check setters.** Keep a list of setters you trust. Compare the setter that `peek` returns, or
+   that `routeAvailable` receives, with that list. Without the check, flow A runs anyone's route.
+   Whoever sees the transaction, for example in a public mempool, can post a route directly
+   before it that pays exactly `amountOutMin`, and keep the rest.
+
+**Optional: report the default.** When the default route runs, the caller can call
+`reportDefault` once, after its call to `peek` or `swap`. The report's `amountOut` is the output
+a route has to beat. Measure it as `swap` measures a fill: the growth of `recipient`'s `tokenOut`
+balance. Builders count a report only when its `reporter` is the contract that called `peek` or
+`swap`, so another contract in the transaction cannot fake one. Without a report, the builder
+traces the default's transfers.
 
 ### What a builder does
 
 1. Simulate the order at its place in the block, with no route posted. Read the request from the
-   `peek`, `swap` or `reportDefault` call, and the default's output from
-   `JITDefaultV1` or from a trace of the default's transfers.
+   `peek` or `swap` call, and the default's output from `JITDefaultV1` or from a trace of the
+   default's transfers.
 2. Ask the routers for routes for that request that fit in the gas the caller's `swap` call
    gets. Keep the best one that beats the default after the builder's fee.
 3. Post it with `setRoute` directly before the order, from a setter the caller trusts.
@@ -278,11 +295,9 @@ the callback's value.
 - **A sandbox, not a fixed function selector.** If the contract holding callers' approvals called
   an arbitrary executor, a route could spend those approvals, for example by naming a token as the
   executor. A fixed selector would also stop that, barring a selector collision, but would limit
-  executors to one function. The sandbox costs about 3.4k gas per routed swap.
+  executors to one function.
 - **No gas limit in the request.** A good value is hard for a caller to compute, and a
-  conservative one shuts out better routes. A builder only posts a route when the whole
-  transaction succeeds with it in simulation, and it sizes routes from the gas the transaction
-  has. A caller that runs routes from setters it does not trust caps its own call instead.
+  conservative one shuts out better routes. Requirements 5 and 6 cover gas instead.
 - **Matching events.** `JITRoutedV1` and `JITDefaultV1` share the request fields, so routed and
   default outcomes compare directly. `JITRoutedV1` also names the caller, setter and executor.
 - **The floor is the caller's.** The settler cannot know what the default would have paid. A
@@ -301,23 +316,24 @@ Measured on a mainnet fork at block 26,410,000: 1 WETH to USDC through the Unisw
 each call in its own transaction. Figures are the gas of the call, without the 21,000 base cost
 and calldata. The v1.3.0 column uses the deployed settler and router. The PoC and JITSettler use
 the same router logic and compiler settings, adapted to the sandbox and paying the recipient
-directly. The v1.3.0 column therefore compares whole designs, not just settler overhead. A v1.3.0
-post is a signed two-word update to the `PrioUpdateRegistry`; a JITSettler post stores the
-executor's call data.
+directly. The v1.3.0 column therefore compares whole designs, not only settler overhead. A v1.3.0
+post is a signed update of two 32-byte storage words in the `PrioUpdateRegistry`, the BuilderNet
+contract for priority updates that v1.x stored routes in. A JITSettler post stores the executor's
+call data.
 
 | Measurement | v1.3.0 | Gattaca PoC | JITSettler |
 |---|---|---|---|
-| Routed swap | 194,930 | 172,379 | 175,353 |
-| Caller side, routed: `peek` + `swap` | 224,270 (`swap` only) | 195,766 | 198,976 |
-| Caller side, no route: `peek` only | 10,389 (failed `swap`) | 5,368 | 5,761 |
-| Post a route | 44,989 | 57,871 | 57,875 |
+| Routed swap | 194,930 | 172,379 | 177,812 |
+| Caller side, routed: `peek` + `swap` | 224,270 (`swap` only) | 195,766 | 199,408 |
+| Caller side, no route: `peek` only | 10,389 (failed `swap`) | 5,368 | 5,699 |
+| Post a route | 44,989 | 57,871 | 58,056 |
 
-- Compared with the PoC, a routed swap costs about 3.0k more, mostly for `JITRoutedV1`, and `peek`
-  about 0.4k more for its arguments.
+- Compared with the PoC, a routed swap costs about 5.4k more, mostly for `JITRoutedV1` and the
+  `currentRoute` bookkeeping (about 1.3k). `peek` costs about 0.3k more for its arguments.
+- With `callback` set and a `routeAvailable` that returns 0, a routed swap costs about 0.8k more.
 - A post stores the executor's call data as is: 260 bytes, or 9 storage slots, in this test. Each
   extra 32 bytes costs about 5.6k to post when the stored word changes.
-- The sandbox adds about 3.4k to a routed swap.
-- `currentRoute` bookkeeping adds about 1.3k to a routed swap (measured after the table above).
+- The sandbox adds about 3.6k to a routed swap.
 
 ## Development
 
