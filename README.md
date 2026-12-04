@@ -178,9 +178,9 @@ with it.
 Set `req.amountOutMin` to the user's minimum. The callback can only raise the floor above it.
 The settler loads the route's data only after the caller accepts, so declining a large route
 costs little. A decline reverts, so the route stays live for later callers. If the callback
-posts a route itself, the call counts as declined. Only set `callback` if your contract implements `routeAvailable`: a caller without
-it declines every route. A revert's data may come from the executor, so treat any revert as
-"fall back".
+posts a route itself, the call counts as declined. Only set `callback` if your contract
+implements `routeAvailable`: a caller without it declines every route. A revert's data may come
+from the executor, so treat any revert as "fall back".
 
 ### Caller requirements
 
@@ -224,8 +224,8 @@ traces the default's transfers.
 ### What a builder does
 
 1. Simulate the order at its place in the block, with no route posted. Read the request from the
-   `peek`, `swap` or `reportDefault` call, and the default's output from
-   `JITDefaultV1` or from a trace of the default's transfers.
+   `peek` or `swap` call, and the default's output from `JITDefaultV1` or from a trace of the
+   default's transfers.
 2. Ask the routers for routes for that request that fit in the gas the caller's `swap` call
    gets. Keep the best one that beats the default after the builder's fee.
 3. Post it with `setRoute` directly before the order, from a setter the caller trusts.
