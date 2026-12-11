@@ -257,6 +257,17 @@ the order may call `swap`.
   setter against builders it trusts, and optionally the caller against known aggregators. The
   router's address alone does not show this, because anyone can post a route through any router.
 
+### Known setters
+
+These builders post routes to the mainnet settler, from these setter addresses. A caller can
+trust them in its `peek` check or in `routeAvailable`. We update this list when a builder starts
+or stops posting, or changes its setter.
+
+| Builder | Setter |
+| --- | --- |
+| BuilderNet | `0x4a1f5Ac5652F8046dC1088095d34a21c526cE548` |
+| Titan | `0x4838B106FCe9647Bdf1E7877BF73cE8B0BAD5f97` |
+
 ### Events
 
 ```solidity
